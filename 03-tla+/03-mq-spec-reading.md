@@ -1,193 +1,317 @@
-# 一个消息队列规约的解读
+# 如何阅读一个消息队列的 TLA+ 规约
 
-这份规约在 [light-mq](https://github.com/SumengQAQ/light-mq) 的 `spec/` 下。挑它来讲，是因为它不算大，十来个动作，几条不变式，但该有的东西都有：缓冲区、状态机、去重、超时、冻结，一个不缺。
+本文以 [light-mq](https://github.com/SumengQAQ/light-mq) 的当前 v2 规约为例，说明如何从一份 TLA+ 模型中读出系统的状态、动作、并发约束和验证边界。规约文件是 [`spec/MQv2.tla`](https://github.com/SumengQAQ/light-mq/blob/main/spec/MQv2.tla)，而不是仓库中较早的 `spec/MQ.tla`；后者仍然保留着旧的 `before`、`after` 等模型内容，不能用来解释当前设计。
 
-跑完是 2.5 亿个去重状态，深度 86。
+这篇文章的重点不是逐行翻译 TLA+ 语法，而是建立一种阅读方法：先找出模型描述了哪些状态，再找出状态允许如何变化，最后判断不变式和活性性质到底排除了哪些错误行为。消息队列只是例子，换成订单、支付、任务调度或分布式锁，这套阅读顺序仍然适用。
 
-读规约和读代码不太一样。代码从 main 进去，跟着调用走一遍大概就知道在干嘛。规约没有入口，它描述的是“所有可能发生的事”，你得先找到那个集合，再看哪些被排除了。
+## 一、先明确：TLA+ 规约描述的是行为，不是实现代码
 
-下面按三遍读。
+阅读 Go、Java 或 Python 代码时，我们通常从入口函数开始，沿着调用关系观察程序会执行哪些语句；TLA+ 没有这种“从 `main` 开始执行”的结构。它描述的是一个状态机：系统当前处于什么状态，以及在什么条件下可以从当前状态转移到下一个状态。
 
-## 第一遍，只看骨架
+可以把一份规约暂时理解成下面三件事：
 
-TLA+ 模块永远是五段：
-
-```
-常量、变量      系统里有什么
-Init            初始状态
-动作            状态怎么变到下一个
-Next            所有动作的析取
-Spec            Init ∧ □[Next]_vars ∧ 公平性
+```text
+状态变量：系统记住了什么；
+动作：系统允许发生什么变化；
+性质：哪些状态或状态序列绝对不能出现，哪些事情最终必须发生。
 ```
 
-第一遍别管动作内部的守卫，只把变量列出来，画一张图：谁在变，谁把谁传给谁。
+TLC 的工作也不是“运行这份程序并观察一次结果”，而是在给定有限常量的前提下枚举状态和状态转移，检查模型是否违反指定的不变式、时序性质或死锁约束。因此，模型检查通过的准确含义是：在当前常量规模、动作定义和抽象假设下，没有发现反例；它不等于 Go 实现、MySQL、磁盘和网络已经全部正确。
 
-这份规约的变量：
+当前 light-mq 的工程设计、ADR 和模型边界，可以结合仓库中的[设计决策与待确认事项](https://github.com/SumengQAQ/light-mq/blob/main/docs/%E8%AE%BE%E8%AE%A1%E5%86%B3%E7%AD%96%E4%B8%8E%E5%BE%85%E7%A1%AE%E8%AE%A4%E4%BA%8B%E9%A1%B9.md)阅读；固定消费者归属的背景则记录在 [ADR-0003](https://github.com/SumengQAQ/light-mq/blob/main/docs/adr/0003-sticky-consumer-for-group-retry.md) 中。
 
-```
-uid             自增计数器
-file[q]         每个队列一个 WAL
-table[q]        每个队列一张表
-return_file[q]  返回结果的 WAL
-cache           入队去重 + 每组最大序号
-consumer_cache  消费端去重
-before[g]       分发协程手上的一组
-after[g]        同上，处理完待写回
-network_buffer  发出去了还没到
-consumer_queue  到了还没开始处理
-func_buffer     正在处理
-frozen          组的 uid 快照
-```
+## 二、阅读规约的第一步：先列出状态变量
 
-十二个，看着多，其实是四条链路：
+当前 `MQv2.tla` 的变量是：
 
-```mermaid
-flowchart LR
-    SM["SubmitToMiddleware"] --> F["file[q]<br/>入队 WAL"]
-    F -->|MoveEventFromFileToTable| T["table[q]"]
-    T -->|Read| B["before[g]"]
-    B -->|DistributeToConsumer| A["after[g]"]
-    B -->|DistributeToConsumer| NB["network_buffer"]
-    NB -->|FromNetWorkBufferToConsumerQueue| CQ["consumer_queue"]
-    CQ -->|ConsumerHandleEvent| FB["func_buffer"]
-    FB -->|HandleComplete| RF["return_file[q]<br/>返回 WAL"]
-    A -->|UpdateTableWithProcessing| T
-    RF -->|WriteResultToTable| T
-    T -->|Timeout| D["状态改 Dead"]
+```tla
+VARIABLES
+    consumer_queue,
+    uid,
+    file,
+    return_file,
+    table,
+    cache,
+    consumer_cache,
+    in_reading,
+    frozen,
+    network_buffer,
+    func_buffer,
+    dispatch
 ```
 
-画完回头看动作名，基本能对上。入队是 `SubmitToMiddleware` 和 `MoveEventFromFileToTable`，分发是 `Read` 和 `DistributeToConsumer`，消费是 `ConsumerHandleEvent` 和 `HandleComplete`，返回是 `WriteResultToTable`。
+不要一开始就钻进某个动作的逻辑表达式。先问每个变量在现实系统中对应什么，它在消息流中处于哪个位置。
 
-多出来两个：`Timeout` 管卡住的组，`AllEventInTerminal` 管停。
+| 变量 | 可以先理解成 | 主要作用 |
+| --- | --- | --- |
+| `uid` | 中间件内部自增编号 | 为模型中的事件生成内部身份 |
+| `file[q]` | 队列 `q` 的入队 WAL 缓冲 | 消息已经被中间件接收，但还没有批量写入表 |
+| `table[q]` | 队列 `q` 的数据库事件表 | 保存事件组和状态机的主要状态 |
+| `return_file[q]` | 队列 `q` 的返回结果 WAL | 暂存消费者处理结果，等待写回数据库 |
+| `cache` | 入队去重与组内序号辅助缓存 | 记录出现过的 uid 和当前组的最大序号 |
+| `consumer_cache[c]` | 消费者 `c` 的去重缓存 | 记录消费者入口已经见过的事件 uid |
+| `in_reading[g]` | 协程 `g` 正在领取的事件组 | 抽象整组领取到状态提交之间的临界区 |
+| `frozen` | 已冻结事件组的 uid 快照 | 检查事件组在不同缓冲区之间有没有被拆开 |
+| `network_buffer[c]` | 发往消费者 `c`、尚未到达的网络缓冲 | 把分发和网络到达拆成两个动作 |
+| `consumer_queue[c]` | 已到达消费者 `c`、尚未开始处理的队列 | 模拟网络到达和消费者开始处理之间的阶段 |
+| `func_buffer[c]` | 消费者 `c` 正在处理的事件组 | 模拟已经进入业务处理但尚未返回结果的消息 |
+| `dispatch` | `(queue, group) -> consumer` 的固定映射 | 表示初始化时确定、之后不改变的消费者归属 |
 
-状态还不够，事件自己在走一个状态机：
+这里最容易误读的是 `in_reading`。它不是一张真正的数据库表，而是规约对“某个协程已经领取了整组事件，但还没有完成状态更新和分发提交”这段临界区的抽象。旧版本曾经使用 `before` 和 `after` 分别表示临时状态，当前 v2 用 `in_reading` 合并了这段过程，具体背景可以看 [ADR-0002](https://github.com/SumengQAQ/light-mq/blob/main/docs/adr/0002-replace-before-after-with-in-reading.md)。
+
+## 三、先看业务单位：事件组，而不是单条消息
+
+light-mq 的消费者处理最小单位是事件组。一个组可能包含多条按照 `seq` 排序的事件，消费者拿到的是完整事件组，而不是从组中拆出来的一条事件。这样做的原因是：如果同一组的事件可以被不同协程或不同消费者分别拿走，消费者就无法在一个完整上下文中处理这组事件。
+
+规约中的事件结构大致是：
+
+```tla
+Event == [
+    u: 1..MAX_UID,
+    queue: QUEUE,
+    group: GROUPS,
+    state: {Pending, Processing, Success, Failed, Dead},
+    seq: 1..MAX_UID,
+    retry: 0..MAX_RETRY,
+    end: BOOLEAN
+]
+```
+
+在真实设计中，生产者还需要提供 `message_id`、`group_name`、`seq`、`end` 和业务负载，中间件内部的 `uid` 只用于内部记录身份；当前规约为了控制模型规模，仍然把 `uid`、组内序号和事件负载做了较强的抽象。特别是，规约里的 `SubmitToMiddleware` 会根据缓存中的最大序号自动生成下一个 `seq`，而真实实现需要处理生产者提供的序号、乱序到达和结束序号约束，这属于模型和工程实现之间已经明确的边界。
+
+事件组的状态机可以先画成这样：
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Pending: SubmitToMiddleware
-    Pending --> Processing: UpdateTableWithProcessing
-    Pending --> Dead: Timeout
-    Processing --> Success: HandleComplete 成功
-    Processing --> Failed: HandleComplete 失败
-    Processing --> Dead: HandleComplete 失败且 retry 到上限
-    Failed --> Processing: 重新分发
+    [*] --> Pending: 入队并落库
+    Pending --> Processing: 领取并分发
+    Failed --> Processing: 失败重试
+    Processing --> Success: 消费成功
+    Processing --> Failed: 消费失败或处理超时
+    Processing --> Dead: 重试达到上限
+    Pending --> Dead: 收集窗口超时
     Success --> [*]
     Dead --> [*]
 ```
 
-`Success` 和 `Dead` 是终态，进去了就不出来。这一点后面写不变式的时候要用到。
+`Success` 和 `Dead` 是终态，旧的消费者结果不能把终态改回 `Failed` 或 `Processing`。`Failed` 不是终态，它表示本次处理失败但仍然允许重试；因此规约必须同时表达 `Pending -> Processing` 和 `Failed -> Processing`，否则数据库状态和实际重试流程就会不一致。
 
-这一步做完，系统的大致形状就有了。剩下的是“为什么这么切”。
+同一个事件组内的事件状态必须保持一致，`retry` 也按照组级语义处理。模型把组内每条事件都拍平保存了 `state` 和 `retry`，再通过 `ConsistentState` 检查它们没有分裂；真实数据库可以采用事件表加组级元数据的形式，但语义上仍然是整组转移。
 
-## 第二遍，找不变式
+## 四、第二步：把变量串成数据流
 
-不变式是规约里最值钱的部分。它说的是：这些状态下，系统一定是对的。
+把动作按照数据流排列后，当前 v2 的骨架如下：
 
-挂了三条约：
-
+```mermaid
+flowchart LR
+    P["SubmitToMiddleware<br/>生产者提交"] --> F["file[q]<br/>入队 WAL"]
+    F -->|MoveEventFromFileToTable| T["table[q]<br/>数据库事件状态"]
+    T -->|Read| R["in_reading[g]<br/>整组领取临界区"]
+    R -->|DistributeToConsumer| NB["network_buffer[c]<br/>网络发送缓冲"]
+    NB -->|FromNetWorkBufferToConsumerQueue| CQ["consumer_queue[c]<br/>消费者队列"]
+    CQ -->|ConsumerHandleEvent| FB["func_buffer[c]<br/>业务处理中"]
+    FB -->|HandleComplete| RF["return_file[q]<br/>返回结果 WAL"]
+    RF -->|WriteResultToTable| T
+    T -->|PendingTimeout| PD["Pending -> Dead"]
+    T -->|ProcessingTimeOut| PF["Processing -> Failed 或 Dead"]
 ```
-FrozenStable     冻结之后，一组的事件不会被拆到两个地方
-ConsistentState  同一组的事件状态一致
-UidOnlyOnce      一个 uid 在表里只有一行
+
+这个图有一个很重要的阅读技巧：动作名不是调用栈，而是“允许发生的一次状态变化”。例如 `Read` 不一定是某个线程调用了一次函数，它表示“存在一个满足条件的协程和事件组，使得读取动作可以发生”；`Next` 会把所有这样的动作放到同一个下一状态关系中。
+
+当前模型的网络缓冲区用于拆分网络发送和网络到达，但没有建模网络重复发送。真实系统中可能出现同一个事件组重复到达消费者入口，消费者需要用按逻辑消费者隔离的去重缓存挡住重复处理；当前模型表达了去重缓存的基本约束，但缓存的持久化、容量、淘汰和进程重启恢复仍然属于实现边界。
+
+## 五、第三步：按动作阅读消息流
+
+### 1. `SubmitToMiddleware`：进入中间件的第一步
+
+这个动作模拟生产者向中间件提交一条事件。对于一个此前没有出现过的 `(queue, group)`，模型从 `seq=1` 开始；对于已经存在的组，则根据 `cache.max_event_seq` 生成下一个序号。新事件的 `uid` 由全局计数器递增得到，事件先进入对应队列的 `file[q]`，而不是直接进入数据库表。
+
+这个动作同时更新 `cache.u` 和 `cache.max_event_seq`。前者用于防止模型内部重复使用 uid，后者用于生成组内序号。这里要注意，当前模型里的 uid 是中间件内部生成的，所以它没有完整表达“生产者超时后用同一个 `message_id` 重试”的真实语义；生产实现仍然需要把生产者消息身份和内部数据库 uid 区分开。
+
+当前规约用表中的结束事件作为一部分边界条件，但真实设计要求在写入入口就记录 `end_seq`，并拒绝 `seq > end_seq` 的后续事件。不能把模型中的简化条件误解成真实实现只需要查询数据库中的 `end` 字段。
+
+### 2. `MoveEventFromFileToTable`：从 WAL 批量落库
+
+这个动作把某个队列的 `file[q]` 中的事件批量加入 `table[q]`，然后清空对应的文件集合。真实 WAL 是顺序追加的文件，规约使用集合是为了把重点放在状态和并发关系上，而不是字节偏移、文件刷盘和记录解析。
+
+动作中还会调用 `FreezeBody`。当一个组第一次出现结束事件时，`frozen` 记录这个组当时的 uid 集合，之后 `FrozenStable` 会检查这个 uid 集合在表、领取临界区、网络缓冲、消费者队列和处理缓冲之间是否保持一致。
+
+这个动作还会把已经属于死信组的新增事件写成 `Dead`，用来保持同组状态一致。真实实现中，收集窗口超时、WAL 损坏导致的不可恢复组，也需要通过组级状态或死信标记避免继续等待永远不会到来的序号。
+
+### 3. `Read`：只领取完整事件组，并占住临界区
+
+`Read(goroutine)` 会从数据库表中寻找一个包含 `Pending` 或 `Failed` 事件、同时存在结束事件的组，并把这个组整体加入 `in_reading[goroutine]`。它不会把组内事件拆开，也不会直接在这一步修改数据库状态。
+
+`Read` 还会检查这个组的 uid 是否已经出现在其他协程的 `in_reading` 中，或者已经出现在当前协程自己正在领取的组中。这部分表达的是“同一事件组不能同时被两个领取流程占用”。真实 MySQL 实现会使用事务和行级排他锁完成类似的临界区；`in_reading` 是模型层的抽象，不是对 InnoDB 锁调度细节的逐行模拟。
+
+当前规约的 `Read` 主要用“存在结束事件”表示组可以被读取，而真实设计还要求序号从 1 到 `end_seq` 连续收齐，并且对结束序号之后的消息在写入入口静默丢弃。因此阅读规约时要把“模型已经表达的条件”和“实现侧需要补充的条件”分开。
+
+### 4. `DistributeToConsumer`：状态更新与分发临界区合并
+
+这个动作从 `in_reading` 取出一个完整事件组，根据固定的 `dispatch[(queue, group)]` 找到逻辑消费者，然后同时完成三件事：
+
+1. 把事件组的副本放入目标消费者的 `network_buffer`；
+2. 把数据库中的非终态事件改为 `Processing`；
+3. 从 `in_reading` 中移除这个组，表示领取临界区已经结束。
+
+这正是 v2 采用 `in_reading` 而不是旧 `before/after` 的地方。工程上可以把它理解成：事务内锁定整组、更新为 `Processing`、提交事务；提交以后再进行网络发送。规约把这些紧密相关的变化合并为一个抽象动作，是为了避免额外的中间状态掩盖真正的事务边界。
+
+`dispatch` 在 `Init` 中被初始化为一个从 `QUEUE × GROUPS` 到 `CONSUMER` 的映射，后续动作不会修改它。因此，同一个事件组第一次分发和进入 `Failed` 后的重试都使用相同的逻辑消费者。这个设计不表示中间件会在 C1 和 C2 之间自动做故障转移；逻辑消费者背后的实例级负载均衡属于消费者侧职责。
+
+### 5. 网络到达与消费者开始处理
+
+`FromNetWorkBufferToConsumerQueue` 把网络缓冲中的事件组移动到消费者队列，模拟消息已经到达但还没有进入业务处理的阶段。
+
+`ConsumerHandleEvent` 再把事件组从消费者队列移动到 `func_buffer`，表示消费者已经开始处理，并把这些 uid 写入对应逻辑消费者的 `consumer_cache`。这一步把“收到消息”和“业务处理完成”拆开，因此可以让超时动作在处理结果返回之前发生。
+
+当前 `HandleComplete` 的失败分支会清理本次事件的消费者去重记录，使失败后的重新投递可以再次进入处理；成功和达到重试上限进入终态时则保留对应的终态信息。这里描述的是当前模型动作的具体行为，不应直接推导出生产系统已经解决了缓存永久保存、容量控制和进程重启恢复。
+
+### 6. `HandleComplete`：消费者结果进入返回 WAL
+
+消费者完成处理后，`HandleComplete` 有三种结果：
+
+```text
+成功：整组写成 Success；
+失败且 retry 尚未达到上限：整组写成 Failed，并增加 retry；
+失败且 retry 已达到上限：整组写成 Dead。
 ```
 
-读不变式的时候，先问它排除了什么状态，不排除会怎样。
+结果不会直接修改数据库，而是进入 `return_file[q]`，之后由 `WriteResultToTable` 批量落库。这个设计和入队 WAL 的思路一致：把高频的小写入先聚合起来，再由同步器批量处理。
 
-拿 `UidOnlyOnce` 说：
+### 7. `PickOne` 与 `WriteResultToTable`：收敛乱序结果
+
+返回结果可能因为网络延迟、重试和批量写入出现多份记录。例如同一 uid 可能先产生 `Failed`，之后又产生 `Success`，旧的 `Failed` 结果却晚一步进入返回 WAL。`PickOne(S, u)` 对返回集合中同一个 uid 的多条记录挑一条：如果存在 `Success` 或 `Dead`，优先挑终态；否则挑 retry 较大的记录。
+
+这样做的模型含义是：在同一批返回 WAL 内部，先把同一个 uid 的候选结果收敛成一条，再写入数据库。真实实现还必须用 MySQL 条件更新保护数据库中的终态，例如只允许当前状态属于 `Processing` 或 `Failed` 时写回；如果数据库已经是 `Success` 或 `Dead`，旧结果影响 0 行即可。
+
+这里也要注意模型边界：当前 `WriteResultToTable` 主要对 `return_file` 内部做 `PickOne`，没有完整模拟“返回结果与数据库当前状态合并比较”的 SQL 竞争过程。规约注释已经指出了这一差异，生产实现不能只因为模型里挑过一次结果，就省略数据库条件更新。
+
+## 六、超时动作解决了什么问题
+
+### `PendingTimeout`
+
+`PendingTimeout` 把尚未进入处理流程的事件组整体设置为 `Dead`。当前规约为了保持模型简单，没有完整表示真实时间，也没有为每个缺失序号维护独立计时器；真实设计需要为缺失位置设置收集窗口，任意位置超时都让整组进入死信，而不是让组无限期占用内存和数据库扫描资源。
+
+### `ProcessingTimeOut`
+
+`ProcessingTimeOut` 针对已经进入 `Processing` 但迟迟没有结果的组。如果组仍未达到最大重试次数，就把整组改为 `Failed` 并增加 retry；如果已经达到上限，就把整组改为 `Dead`。
+
+它还检查事件组不在任何 `in_reading` 中，因为领取临界区内的组不应该被超时扫描同时处理。动作没有把网络、消费者队列和 `func_buffer` 的所有实现细节都展开，而是用“Processing 后没有返回结果”这一抽象表达进程崩溃、网络丢失或消费者长期不响应等情况。
+
+## 七、第三步：看不变式，而不是只看动作
+
+动作描述“系统可以怎么走”，不变式描述“无论怎么走，都不能走到哪里”。当前 `common.cfg` 检查的主要不变式有四条。
+
+### 1. `FrozenStable`：事件组不能被拆开
+
+`frozen[(queue, group)]` 保存组被冻结时的 uid 集合。`FrozenStable` 分别检查这个组在数据库表、`in_reading`、`network_buffer`、`consumer_queue` 和 `func_buffer` 中的 uid 集合。
+
+它要保证的不是“事件一定按顺序到达”，而是：一旦组被认为已经形成，任何处理中间位置都只能持有完整的同一组，不能出现一半 uid 在消费者 C1、另一半 uid 在消费者 C2 的情况。这是组级投递设计的核心安全性。
+
+### 2. `ConsistentState`：同一组不能出现分裂状态
+
+这个不变式对每个队列和每个事件组计算状态集合，要求集合的基数为 1。换句话说，不能同时出现：
+
+```text
+seq=1 是 Processing，seq=2 是 Failed；
+seq=1 是 Success，seq=2 是 Pending；
+```
+
+整组领取、整组成功、整组失败和整组超时都必须同时更新组内事件，这就是为什么“按组”不是查询层面的偏好，而是状态机正确性的前提。
+
+### 3. `UidOnlyOnce`：数据库主表中同一 uid 只有一行
+
+它比较数据库表中的总行数和 uid 集合的基数。如果两者相等，就说明没有两个不同的数据库行共享同一个 uid。
+
+这个不变式主要约束批量结果写回。如果同一个 uid 的 `Failed` 和 `Success` 都被直接追加进表，数据库中就会出现两行，后续的组状态和终态保护都会变得非常难以表达。因此结果写回需要先按 uid 收敛，实际 SQL 还需要依靠唯一键和条件更新兜底。
+
+### 4. `DedupOnlyForLiveOrSuccess`：去重缓存不能无故残留
+
+这个不变式要求：如果 uid 出现在某个消费者的去重缓存中，那么它要么仍在该消费者的 `func_buffer` 中处理，要么已经在数据库或返回 WAL 中处于 `Success` 或 `Dead` 等终态。它不允许一个已经失败、已经离开处理流程、却没有终态依据的 uid 永久残留在缓存中。
+
+这条性质需要结合当前模型的缓存删除动作理解：失败分支会删除本次 uid 的缓存记录，成功或死信分支则保留终态痕迹。它表达的是当前 v2 模型中的去重生命周期，不等于已经决定了生产系统的缓存持久化和淘汰策略。
+
+## 八、公平性和活性：为什么动作“最终会发生”
+
+安全性回答的是“坏事永远不会发生”，例如同一组不会被拆开；活性回答的是“好事最终会发生”，例如一个持续可处理的动作不能永远被系统忽略。
+
+在 `Spec` 中，`Init` 描述初始状态，`[][Next]_vars` 描述所有允许的下一步变化和停顿，`WF_vars(...)` 则为若干动作添加弱公平性约束。弱公平性的直观含义是：如果某个动作从某一时刻开始一直处于可执行状态，那么它最终不能永远得不到执行机会。
+
+没有公平性时，模型可以构造一种很不自然但逻辑上合法的行为：`MoveEventFromFileToTable` 明明一直可执行，却始终选择其他动作，导致消息永远躺在文件缓冲中。这样的行为不一定违反安全性，但会让“消息最终能被处理”失去意义。
+
+规约还定义了：
 
 ```tla
-∀ q ∈ QUEUE:
-    Cardinality(table[q]) = Cardinality({x.u: x ∈ table[q]})
+FinalConvergence ==
+    ◇□(∀ q ∈ QUEUE: ∀ e ∈ table[q]: e.state ∈ Terminal)
 ```
 
-左边是行数，右边是不同的 uid 个数。相等就是“没有重复的 uid”。
+它想表达的是：最终会到达一个稳定阶段，数据库中的所有事件都处于 `Success` 或 `Dead`。不过当前配置文件主要把 `FrozenStable`、`ConsistentState`、`UidOnlyOnce` 和 `DedupOnlyForLiveOrSuccess` 放在 `INVARIANT` 中检查；`FinalConvergence` 虽然定义在模块里，但不能仅凭它出现在 `.tla` 文件中就说当前 TLC 命令已经完成了这条活性性质的正式检查。是否检查活性，要看配置中的 `PROPERTY` 以及实际运行命令。
 
-写这条之前，`table` 里确实会重复。原因是 `return_file` 只追加：一组失败一次、成功一次，就写进去两批。落库时如果直接把两批并进表里，同一个 uid 就有两行，一行 `Failed` 一行 `Success`。
+`AllEventInTermainal` 是一个保持当前状态不变的动作。当所有事件都已经进入终态时，它允许模型显式地停在这个终态上。使用 `-deadlock` 检查时，如果一个状态没有任何非停顿动作，TLC 会把它当成死锁；这个动作把“系统已经完成、可以停住”与“系统卡死、没有完成”区分开来。动作名中的 `Termainal` 是当前规约中的拼写，不影响它的语义。
 
-麻烦在于，后面所有不变式都得考虑两行的情况。比如“一组只有一种状态”这条直接写不出来，因为表里真的会 `Failed` 和 `Success` 并存。
+## 九、如何运行当前模型检查
 
-解决办法是落库之前按 uid 挑一条，终态优先，没有终态就挑 retry 最大的。挑完 `UidOnlyOnce` 才成立，其他不变式也好写了。
+仓库的 `spec/common.cfg` 使用较小的常量：
 
-这段过程在仓库的 ADR 里，比读规约本身有意思，因为它讲的是“为什么会有这条不变式”，而不是“这条不变式是什么意思”。
-
-## 第三遍，看公平性
-
-`Spec` 最后几行是 `WF_vars(...)`。
-
-```tla
-Spec ≜
-    ∧ Init
-    ∧ [][Next]_vars
-    ∧ WF_vars(SubmitToMiddleware 那一串)
-    ∧ WF_vars(MoveEventFromFileToTable)
-    ...
+```text
+QUEUE      = {Q1, Q2}
+CONSUMER   = {C1, C2}
+GOROUTINES = {G1, G2}
+GROUPS     = {GR1, GR2}
+MAX_UID    = 2
+MAX_RETRY  = 1
 ```
 
-`WF` 的意思是：一个动作从某一刻起一直可执行，那它最终会被执行。
+它适合进行完整状态空间检查。运行方式是：
 
-没有它会怎样？模型里可以一直不执行某个动作，事件永远躺在 file 里，最后也“符合规约”。因为规约只说“可以做”，没说“必须做”。
-
-活性 `FinalConvergence` 就是靠 `WF` 撑的：
-
-```tla
-FinalConvergence ≜ ◇□(∀ q ∈ QUEUE: ∀ e ∈ table[q]: e.state ∈ Terminal)
+```bash
+cd light-mq/spec
+java -cp ~/tla2tools.jar tlc2.TLC -deadlock -config common.cfg MQv2.tla
 ```
 
-最终所有事件都到终态。没有 `WF_vars(Timeout)`，卡住的组可以永远卡着，这条就不成立。
+仓库当前记录的完整检查结果没有发现错误，生成了 3,079,405 个状态，其中 685,357 个不同状态，完整状态图深度为 39；具体记录见 [`spec/结果.txt`](https://github.com/SumengQAQ/light-mq/blob/main/spec/%E7%BB%93%E6%9E%9C.txt)。这些数字说明当前这个有限模型通过了检查，不代表把 `MAX_UID` 和 `MAX_RETRY` 提高以后仍然能在相同时间内完成，也不代表模型没有抽象掉的现实问题。
 
-`AllEventInTerminal` 那个动作看着奇怪，其实是为了防死锁。所有事件到终态之后，其他动作全不可执行，TLC 会判成死锁。加一个“到这一步允许停住”的空动作，它就不报了。
+`spec/simulation.cfg` 使用 `MAX_UID = 3` 和 `MAX_RETRY = 2`，状态空间明显更大，因此采用 TLC 仿真。仓库记录的 `num=100000` 仿真已经通过；仿真是随机抽取执行路径，不等于完整遍历所有可达状态，不能和 `common.cfg` 的穷举结果混为一谈。
 
-## 几个具体的坑
+读取历史结果时要注意，`spec/check_result2.txt` 保存的是曾经发现的“第一次给 C1、失败后第二次给 C2”的反例，它解释了为什么后来增加了初始化时固定的 `dispatch` 映射。历史反例的存在不表示当前 v2 仍然采用错误的消费者转移设计。
 
-### CHOOSE 和 ∃ 不一样
+## 十、从这个规约中真正验证了什么
 
-`CHOOSE x ∈ S: P(x)` 返回一个值，`∃ x ∈ S: P(x)` 返回真假。
+在当前有限模型和当前抽象下，可以把验证结果理解为：
 
-写状态迁移要的是“从 S 里任选一个”的那种不确定性，得用 `∃`：
+- 事件组在领取和处理链路中不会被拆到多个流程；
+- 同一个事件组内的数据库事件不会分裂成不同状态；
+- 数据库主表中不会因为结果批量写回而出现重复 uid；
+- 消费者去重缓存不会在模型允许的生命周期之外无条件残留；
+- 固定的 `dispatch[(queue, group)]` 不会因为重试而改变，因此重试仍然回到同一个逻辑消费者；
+- 当前配置下没有发现声明不变式的反例。
 
-```tla
-∃ x ∈ S: v' = x
-```
+这些结论都带着“在模型范围内”的限定。TLA+ 检查的是你写进去的动作和约束，而不是你脑中没有写出来的真实实现规则。
 
-用 `CHOOSE` 只有一条路径，模型只检查了其中一个值。
+## 十一、当前规约没有完整验证什么
 
-`CHOOSE` 适合写辅助函数，比如“从这组事件里挑一条取它的 queue 字段”，那里不需要分叉。
+下面这些内容目前不能从 TLC 通过直接推出已经被生产系统解决：
 
-### 时序公式外面的量词，域必须是常量
+1. 真实 MySQL/InnoDB 的锁获取顺序、死锁检测、事务隔离级别和锁等待；`in_reading` 只是对整组领取临界区的抽象。
+2. WAL 的 `fsync`、分段、检查点、删除和归档，以及进程崩溃时从半条记录恢复的过程。
+3. 网络重复发送、网络断开、返回结果乱序的全部组合；当前模型拆分了网络阶段，但没有加入任意重复消息动作。
+4. 消费者进程重启后的去重缓存恢复、缓存容量和淘汰策略；当前模型中的缓存生命周期比真实系统简单。
+5. 生产者提供的非连续 `seq`、`end` 先到以及结束序号之后消息的写入拒绝；这些规则在工程设计中已经明确，但当前 `SubmitToMiddleware` 仍然使用了简化的自增序号。
+6. WAL 损坏导致缺失事件时如何在数据库中表示“整个组直接 Dead”；这需要实现侧增加组级死信标记或事件组元数据。
+7. 消费者业务副作用的严格恰好一次执行。队列可以提供至少一次投递和入口去重，但外部数据库、HTTP 服务或文件系统副作用仍然需要业务幂等设计。
 
-第一次写活性的时候直接报错：
+## 十二、读一份 TLA+ 规约时可以重复使用的顺序
 
-```tla
-∀ event ∈ table[q]: ◇□(event.state ∈ Terminal)
-```
+以后面对新的规约，可以按照下面的顺序阅读，而不必一开始就试图理解每个逻辑符号：
 
-`table` 是变量，TLC 没法把公式编译成自动机，因为量词域每一层状态都不一样。
+1. 先找 `CONSTANTS` 和 `VARIABLES`，把系统中真正会变化的状态列出来；
+2. 再看 `Init`，确认初始状态里哪些集合为空、哪些映射已经固定；
+3. 浏览每个动作的输入、守卫和 primed 变量，判断它会移动什么、修改什么；
+4. 找到 `Next`，确认所有动作的析取是否覆盖了系统允许的状态转移；
+5. 把动作画成数据流或状态图，先形成系统骨架，再回来看细节；
+6. 阅读不变式，逐条问“它排除了哪一种错误状态”；
+7. 阅读 `WF`、`SF` 和时序性质，确认“最终会发生”是模型约束、配置属性，还是只是注释中的设计意图；
+8. 最后检查 `.cfg` 中到底配置了哪些常量、不变式和性质，并区分完整穷举、仿真和历史反例。
 
-改成：
-
-```tla
-◇□(∀ q ∈ QUEUE: ∀ e ∈ table[q]: e.state ∈ Terminal)
-```
-
-时序操作符放最外面，量词进到谓词里面。
-
-规律是 `□` 和 `∀` 可以交换，`◇` 不行。`□(∀ x: P)` 和 `∀ x: □P` 等价，`◇(∀ x: P)` 和 `∀ x: ◇P` 不等价。所以要么量词域是常量，要么把 `◇` 放外面。
-
-### 变量同时被赋值和 UNCHANGED
-
-```tla
-∧ table' = ...
-∧ UNCHANGED ⟨..., table, ...⟩
-```
-
-两句都在说 table，一句说它变了，一句说它没变。TLA+ 不管这个矛盾，语法照样过，但动作永远不可执行。
-
-遇到这个是因为把冻结拆成了独立动作，和落库用 `∧` 拼在一起。两个动作各自约束 table，拼起来就冲突。
-
-解决办法是合并成一个，或者让其中一个不再约束那个变量。
-
-## 最后
-
-这份规约现在能跑，但没验活性。要验的话把 `FinalConvergence` 加进 cfg 的 `PROPERTY`，状态空间还要再翻一倍。
-
-还留了一条没写的不变式，因为有个竞态窗口不好表达：`return_file` 里已经是 `Success`，但还没落库，数据库里那一行还是 `Failed`。这个窗口里“要么在表里是终态，要么在 WAL 里是终态”是假的，业务上没事，消费者有去重，但写不成一条干净的不变式。
+如果一份规约读完后只能复述动作名称，却说不清每条不变式防止什么错误，通常说明还停留在语法层面；真正读懂的标志，是能够从一条反例解释“哪个状态先出现、哪个动作把它放大、应该增加什么约束或改变什么设计”。
